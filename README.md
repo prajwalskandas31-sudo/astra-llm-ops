@@ -30,7 +30,7 @@ echo "AGENT_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(36))'
 docker compose up -d --build          # GPU: uncomment the deploy block in docker-compose.yml first
 ```
 
-Only the agent's port (8080) is published. Put it behind HTTPS (for example Caddy with its own subdomain), or allow only the app server's IP in the firewall.
+The agent listens on `127.0.0.1:8080` only. Publish it through an HTTPS reverse proxy on the model server (for example Caddy with its own subdomain), and if you can, allow only the app server's IP. The console accepts only `https://` agent URLs, or loopback ones such as an SSH tunnel.
 
 ## App server (console + gateway)
 
@@ -56,7 +56,9 @@ Sign in, open **Settings**, and enter the agent URL and token (or set `UPSTREAM_
 - There is one login, set by `OPS_EMAIL` and a PBKDF2 password hash. Repeated wrong passwords lock that address out for 15 minutes.
 - The session cookie is HttpOnly, Secure and SameSite=Strict. Every state-changing request must also carry an `X-Ops` header.
 - API keys are stored twice: an HMAC for lookup and an AES-GCM copy so the owner can show a key again. The agent token is encrypted the same way. Both use keys derived from `OPS_SECRET`.
-- Model names are checked against a strict pattern before they reach the model server. The agent only passes through a fixed list of Ollama endpoints.
+- Model names are checked against a strict pattern before they reach the model server. The agent only passes through a fixed list of Ollama endpoints, and runs as a non-root user.
+- Quotas: before a request is forwarded, its tokens are reserved against the account's monthly budget. `max_tokens` is capped to what is left (and to `GATEWAY_MAX_TOKENS`), and concurrent requests per key are limited (`GATEWAY_MAX_CONCURRENT`). If a stream ends without a usage chunk, its tokens are estimated from the streamed text.
+- Behind the proxy, only the last `X-Forwarded-For` entry (added by your own proxy) counts as the client address. Uvicorn's own proxy-header handling is off.
 
 ## Tests
 

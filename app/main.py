@@ -282,10 +282,13 @@ async def headers(request: Request, call_next):
 
 
 def client_ip(request: Request) -> str:
-    # behind Caddy on the same host: trust X-Forwarded-For only from loopback / docker bridge
+    """The visitor's address. Behind Caddy on the same host (reached via loopback or the docker bridge), the
+    proxy appends the real client address as the LAST X-Forwarded-For entry; earlier entries are whatever the
+    client sent and must not be trusted."""
     peer = request.client.host if request.client else ""
     if peer.startswith(("127.", "172.", "::1")):
-        return (request.headers.get("x-forwarded-for", "").split(",")[0].strip() or peer)
+        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        return hops[-1] if hops else peer
     return peer
 
 
@@ -305,6 +308,7 @@ class LoginIn(BaseModel):
 
 
 FAILS_WINDOW, FAILS_MAX = 900, 8
+FAILS_MAX_ALL = 40   # all addresses together: there is one account, so slow down any distributed guessing too
 
 
 @app.post("/api/login")
@@ -313,7 +317,8 @@ def login(body: LoginIn, request: Request, response: Response):
     with closing(db()) as con, con:
         con.execute("DELETE FROM login_fails WHERE at < ?", (time.time() - FAILS_WINDOW,))
         fails = con.execute("SELECT COUNT(*) FROM login_fails WHERE ip=?", (ip,)).fetchone()[0]
-    if fails >= FAILS_MAX:
+        fails_all = con.execute("SELECT COUNT(*) FROM login_fails").fetchone()[0]
+    if fails >= FAILS_MAX or fails_all >= FAILS_MAX_ALL:
         raise HTTPException(429, "Too many attempts. Wait 15 minutes.")
     ok = bool(OPS_EMAIL) and hmac.compare_digest(body.email.strip().lower(), OPS_EMAIL) \
         and verify_password(body.password, OPS_PASSWORD_HASH)
@@ -714,8 +719,8 @@ def get_settings(_: dict = Depends(require_login)):
 def put_settings(body: SettingsIn, _: dict = Depends(require_login)):
     if body.upstream_url is not None:
         u = body.upstream_url.strip().rstrip("/")
-        if u and not u.startswith(("http://", "https://")):
-            raise HTTPException(400, "The model server URL must start with http:// or https://")
+        if u and not (u.startswith("https://") or u.startswith(("http://127.", "http://localhost", "http://[::1]"))):
+            raise HTTPException(400, "The model server URL must use https:// (the agent token travels with every request)")
         set_setting("upstream_url", u)
     if body.upstream_token:
         set_setting("upstream_token_enc", enc(body.upstream_token.strip()))
@@ -730,6 +735,20 @@ def put_settings(body: SettingsIn, _: dict = Depends(require_login)):
 # ------------------------------------------------------------------ gateway (/v1, OpenAI-compatible)
 _rpm: dict[str, list[float]] = {}
 _rpm_lock = threading.Lock()
+_reserved: dict[str, int] = {}      # tokens promised to requests still running, per account
+_inflight: dict[str, int] = {}
+MAX_TOKENS_CAP = int(os.getenv("GATEWAY_MAX_TOKENS", "4096"))
+MAX_CONCURRENT = int(os.getenv("GATEWAY_MAX_CONCURRENT", "8"))
+
+
+def _estimate_prompt(body: dict) -> int:
+    return max(1, len(json.dumps(body.get("messages", []), ensure_ascii=False)) // 3)
+
+
+def _release(aid: str, reserved: int) -> None:
+    with _rpm_lock:
+        _reserved[aid] = max(0, _reserved.get(aid, 0) - reserved)
+        _inflight[aid] = max(0, _inflight.get(aid, 0) - 1)
 
 
 def _gateway_account(request: Request) -> sqlite3.Row:
@@ -786,23 +805,42 @@ async def v1_chat(request: Request):
     allowed = json.loads(a["models"])
     if allowed and model not in allowed:
         return _err(403, f"This key may not use {model}", "permission_error")
+    try:
+        want_out = int(body.get("max_completion_tokens") or body.get("max_tokens") or MAX_TOKENS_CAP)
+    except (TypeError, ValueError):
+        return _err(400, "max_tokens must be a number")
+    want_out = max(1, min(want_out, MAX_TOKENS_CAP))
+    prompt_est = _estimate_prompt(body)
+    used = 0
     if a["monthly_token_limit"]:
         rows = _usage_rows(max(_month_start(), a["usage_reset_at"] or ""), a["id"])
-        if sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows) >= a["monthly_token_limit"]:
-            return _err(429, "Monthly token limit reached for this key", "rate_limit_error")
-    if a["rpm_limit"]:
-        with _rpm_lock:
+        used = sum(r["prompt_tokens"] + r["completion_tokens"] for r in rows)
+    with _rpm_lock:   # check and reserve in one step, so parallel requests cannot all pass the same check
+        if a["monthly_token_limit"]:
+            left = a["monthly_token_limit"] - used - _reserved.get(a["id"], 0) - prompt_est
+            if left <= 0:
+                return _err(429, "Monthly token limit reached for this key", "rate_limit_error")
+            want_out = min(want_out, left)      # never let one answer run past the budget
+        if _inflight.get(a["id"], 0) >= MAX_CONCURRENT:
+            return _err(429, "Too many requests at once for this key", "rate_limit_error")
+        if a["rpm_limit"]:
             now = time.monotonic()
             recent = [t for t in _rpm.get(a["id"], []) if now - t < 60]
             if len(recent) >= a["rpm_limit"]:
                 return _err(429, "Too many requests per minute for this key", "rate_limit_error")
             _rpm[a["id"]] = recent + [now]
+        reserved = prompt_est + want_out
+        _reserved[a["id"]] = _reserved.get(a["id"], 0) + reserved
+        _inflight[a["id"]] = _inflight.get(a["id"], 0) + 1
+    body.pop("max_completion_tokens", None)
+    body["max_tokens"] = want_out
     body["model"] = model
     stream = bool(body.get("stream"))
     if stream:
         body["stream_options"] = {"include_usage": True}
     url, tok = upstream()
     if not url:
+        _release(a["id"], reserved)
         return _err(503, "The model server is not configured", "upstream_error")
     t0 = time.monotonic()
     client = httpx.AsyncClient(timeout=httpx.Timeout(30, read=UPSTREAM_TIMEOUT))
@@ -811,10 +849,12 @@ async def v1_chat(request: Request):
         r = await client.send(req, stream=stream)
     except httpx.HTTPError as e:
         await client.aclose()
+        _release(a["id"], reserved)
         _record(a, model, 0, 0, round((time.monotonic() - t0) * 1000), 502, type(e).__name__, stream)
         return _err(502, "Model server unreachable", "upstream_error")
     if not stream:
         await client.aclose()
+        _release(a["id"], reserved)
         ms = round((time.monotonic() - t0) * 1000)
         try:
             out = r.json()
@@ -827,18 +867,25 @@ async def v1_chat(request: Request):
 
     async def relay():
         pt = ct = 0
+        streamed_chars = 0     # fallback when the server sends no usage chunk (or the client hangs up first)
         try:
             async for line in r.aiter_lines():
                 if line.startswith("data: ") and line[6:].strip() not in ("", "[DONE]"):
                     try:
-                        u = json.loads(line[6:]).get("usage") or {}
+                        chunk = json.loads(line[6:])
+                        u = chunk.get("usage") or {}
                         pt, ct = int(u.get("prompt_tokens") or pt), int(u.get("completion_tokens") or ct)
-                    except ValueError:
+                        for ch in chunk.get("choices") or []:
+                            streamed_chars += len(str((ch.get("delta") or {}).get("content") or ""))
+                    except (ValueError, AttributeError):
                         pass
                 yield line + "\n"
         finally:
             await r.aclose()
             await client.aclose()
+            _release(a["id"], reserved)
+            if not ct and streamed_chars:
+                pt, ct = pt or prompt_est, max(1, streamed_chars // 3)
             _record(a, model, pt, ct, round((time.monotonic() - t0) * 1000), r.status_code, None, True)
     return StreamingResponse(relay(), status_code=r.status_code, media_type="text/event-stream")
 

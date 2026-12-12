@@ -21,7 +21,7 @@ services:
     environment:
       OLLAMA_URL: http://ollama:11434
     ports:
-      - "${AGENT_BIND:-0.0.0.0}:8080:8080"
+      - "${AGENT_BIND:-127.0.0.1}:8080:8080"   # reach it through an HTTPS proxy (see README), not directly
     pid: host            # host-wide CPU/memory figures
     depends_on: [ollama]
     restart: unless-stopped
