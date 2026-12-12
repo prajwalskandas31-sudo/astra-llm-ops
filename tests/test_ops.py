@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 PW = secrets.token_urlsafe(16)                      # generated at run time: nothing secret-looking is committed
 os.environ.update(OPS_DB=os.path.join(tempfile.mkdtemp(), "ops.db"), OPS_EMAIL="owner@example.com",
                   OPS_SECRET=secrets.token_urlsafe(40), OPS_COOKIE_SECURE="false",
-                  UPSTREAM_URL="http://agent.test", UPSTREAM_TOKEN="fake-agent-credential")
+                  UPSTREAM_URL="https://agent.test", UPSTREAM_TOKEN="fake-agent-credential")
 from app import main  # noqa: E402
 
 main.OPS_PASSWORD_HASH = main.hash_password(PW, 1000)
@@ -76,14 +76,14 @@ async def chat(request: Request):
 
 def _sync_request(method, url, headers=None, timeout=None, **kw):
     with TestClient(fake) as c:
-        r = c.request(method, url.replace("http://agent.test", ""), headers=headers, **kw)
+        r = c.request(method, url.replace("https://agent.test", ""), headers=headers, **kw)
     return httpx.Response(r.status_code, content=r.content, headers=r.headers)
 
 
 class _AsyncClient(httpx.AsyncClient):
     def __init__(self, *a, **k):
         k.pop("transport", None)
-        super().__init__(*a, transport=httpx.ASGITransport(app=fake), base_url="http://agent.test", **k)
+        super().__init__(*a, transport=httpx.ASGITransport(app=fake), base_url="https://agent.test", **k)
 
 
 @pytest.fixture(autouse=True)
@@ -191,7 +191,38 @@ def test_model_controls_and_settings():
     assert next(x for x in c.get("/api/models").json()["installed"] if x["name"] == "llama-tiny:latest")["running"]
     assert c.post("/api/models/unload", json={"name": "llama-tiny:latest"}).status_code == 200
     assert c.post("/api/models/load", json={"name": "bad name; rm -rf"}).status_code == 422
-    s = c.put("/api/settings", json={"upstream_url": "http://agent.test", "upstream_token": "fake-agent-credential", "price_in": 0.15}).json()
+    s = c.put("/api/settings", json={"upstream_url": "https://agent.test", "upstream_token": "fake-agent-credential", "price_in": 0.15}).json()
     assert s["upstream_token_hint"] == "…" + "fake-agent-credential"[-4:] and s["price_in"] == 0.15
     assert c.put("/api/settings", json={"upstream_url": "ftp://x"}).status_code == 400
     assert "fake-agent-credential" not in c.get("/api/settings").text
+
+
+def test_spoofed_forwarded_for_does_not_escape_the_lockout():
+    from starlette.requests import Request as R
+
+    def req(xff):
+        return R({"type": "http", "client": ("172.18.0.1", 5000), "headers": [(b"x-forwarded-for", xff.encode())]})
+    assert main.client_ip(req("1.2.3.4, 203.0.113.9")) == "203.0.113.9"   # the proxy's entry, not the client's claim
+    assert main.client_ip(R({"type": "http", "client": ("198.51.100.7", 1), "headers": [(b"x-forwarded-for", b"9.9.9.9")]})) == "198.51.100.7"
+
+
+def test_answers_are_capped_to_the_remaining_monthly_budget():
+    c = ops()
+    c.post("/api/models/default", json={"name": "qwen-small:latest"})
+    r = c.post("/api/accounts", json={"name": "Capped", "monthly_token_limit": 5000})
+    key, aid = r.json()["key"], r.json()["id"]
+    gw = TestClient(main.app)
+    out = gw.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
+                  json={"model": "default", "max_tokens": 100000, "messages": [{"role": "user", "content": "hi"}]})
+    assert out.status_code == 200
+    sent = STATE["calls"][-1][1]["max_tokens"]
+    assert 0 < sent < 5000                                    # clamped to what is left, not the 100000 asked for
+    assert main._reserved.get(aid, 0) == 0 and main._inflight.get(aid, 0) == 0   # reservation released
+    c.delete(f"/api/accounts/{aid}")
+
+
+def test_agent_url_must_be_https():
+    c = ops()
+    assert c.put("/api/settings", json={"upstream_url": "http://203.0.113.5:8080"}).status_code == 400
+    assert c.put("/api/settings", json={"upstream_url": "http://127.0.0.1:8080"}).status_code == 200
+    assert c.put("/api/settings", json={"upstream_url": "https://agent.test"}).status_code == 200
