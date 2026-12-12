@@ -10,5 +10,22 @@ services:
       - ops-data:/data
     restart: unless-stopped
     mem_limit: 256m
+
+  # Optional: reach the agent through an SSH tunnel instead of HTTPS. Turn it on with COMPOSE_PROFILES=tunnel
+  # in .env, set TUNNEL_TARGET, and put the key in TUNNEL_KEYS (see README). It shares the console's network,
+  # so the console uses UPSTREAM_URL=http://127.0.0.1:8090.
+  tunnel:
+    profiles: [tunnel]
+    build: ./tunnel
+    network_mode: "service:llm-ops"
+    environment:
+      TUNNEL_TARGET: ${TUNNEL_TARGET:-}
+      TUNNEL_SSH_PORT: ${TUNNEL_SSH_PORT:-22}
+    volumes:
+      - ${TUNNEL_KEYS:-./tunnel-keys}:/keys:ro
+    depends_on: [llm-ops]
+    restart: unless-stopped
+    mem_limit: 32m
+
 volumes:
   ops-data:
