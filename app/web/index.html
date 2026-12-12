@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Astra LLM Ops</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f46e5'/><path d='M9 21l4-10 3 7 2-4 5 7' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <section id="login" class="login" hidden>
+    <form id="loginForm" class="card login-card">
+      <div class="brand"><span class="mark"></span>Astra LLM Ops</div>
+      <p class="sub">Your model server, accounts and costs.</p>
+      <label>Email<input id="email" type="email" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button class="btn primary">Sign in</button>
+      <p id="loginMsg" class="err"></p>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <header class="top">
+      <div class="brand"><span class="mark"></span>Astra LLM Ops</div>
+      <nav id="tabs">
+        <button data-tab="overview" class="on">Overview</button>
+        <button data-tab="models">Models</button>
+        <button data-tab="schedule">Schedule</button>
+        <button data-tab="accounts">Accounts</button>
+        <button data-tab="requests">Requests</button>
+        <button data-tab="settings">Settings</button>
+      </nav>
+      <span class="spacer"></span>
+      <span id="who" class="sub"></span>
+      <button id="logout" class="btn small">Sign out</button>
+    </header>
+    <main>
+      <div id="msg"></div>
+
+      <section data-pane="overview">
+        <div id="serverState"></div>
+        <div class="stats" id="kpis"></div>
+        <div class="grid2">
+          <div class="card"><h2>Model server</h2><div id="server"></div></div>
+          <div class="card"><h2>Requests, last 24 hours (IST)</h2><div id="chart" class="chart"></div><p class="sub" id="chartNote"></p></div>
+        </div>
+      </section>
+
+      <section data-pane="models" hidden>
+        <div class="card">
+          <div class="bar"><h2>Installed models</h2><span class="spacer"></span><span class="sub" id="modelNote"></span></div>
+          <table><thead><tr><th>Model</th><th>Size</th><th>Details</th><th>State</th><th></th></tr></thead><tbody id="modelRows"></tbody></table>
+        </div>
+        <div class="grid2">
+          <div class="card">
+            <h2>Download a model</h2>
+            <p class="sub">Any name from the Ollama library, e.g. <code>qwen2.5:7b-instruct</code>, <code>llama3.1:8b</code>, <code>gemma3:4b</code>.</p>
+            <form id="pullForm" class="row"><input id="pullName" placeholder="model:tag" required pattern="[A-Za-z0-9._:/-]+"><button class="btn primary">Download</button></form>
+            <div id="pulls"></div>
+          </div>
+          <div class="card">
+            <h2>Try a model</h2>
+            <form id="tryForm"><div class="row"><select id="tryModel"></select></div>
+              <textarea id="tryPrompt" rows="3" placeholder="Ask something…">Reply in one sentence: what is KYC?</textarea>
+              <button class="btn">Send</button></form>
+            <pre id="tryOut" class="out"></pre>
+          </div>
+        </div>
+      </section>
+
+      <section data-pane="schedule" hidden>
+        <div class="card">
+          <div class="bar"><h2>Which model runs when</h2><span class="spacer"></span><span id="schedNow" class="sub"></span></div>
+          <p class="sub">Times are India time. The first matching rule wins; outside every rule the default model runs. Apps that ask for model <code>default</code> get the scheduled one.</p>
+          <table><thead><tr><th>Model</th><th>Days</th><th>From</th><th>To</th><th>On</th><th>Note</th><th></th></tr></thead><tbody id="ruleRows"></tbody></table>
+          <form id="ruleForm" class="row wrap" style="margin-top:12px">
+            <select id="ruleModel" required></select>
+            <span id="ruleDays" class="days"></span>
+            <input id="ruleStart" type="time" value="09:00" required>
+            <input id="ruleEnd" type="time" value="21:00" required>
+            <input id="ruleNote" placeholder="Note (optional)" maxlength="200">
+            <button class="btn primary">Add rule</button>
+          </form>
+          <div class="row wrap" style="margin-top:14px">
+            <label class="check"><input type="checkbox" id="enforce"> Load the scheduled model automatically</label>
+            <label class="check"><input type="checkbox" id="exclusive"> Unload other models (frees GPU memory)</label>
+          </div>
+          <p class="sub" id="schedState"></p>
+        </div>
+      </section>
+
+      <section data-pane="accounts" hidden>
+        <div class="card">
+          <div class="bar"><h2>API accounts</h2><span class="spacer"></span><button class="btn primary" id="newAcct">New account</button></div>
+          <p class="sub">Each app or person gets its own key. Base URL for apps: <code id="baseUrl"></code> (OpenAI-compatible). Cost uses the account's price per million tokens.</p>
+          <table><thead><tr><th>Account</th><th>Key</th><th class="num">This month</th><th class="num">Cost (month)</th><th class="num">Since reset</th><th>Limit</th><th>Last used</th><th></th></tr></thead><tbody id="acctRows"></tbody></table>
+        </div>
+        <dialog id="acctDlg"><form id="acctForm" method="dialog" class="dlg">
+          <h2 id="acctTitle">New account</h2>
+          <label>Name<input id="aName" required maxlength="80"></label>
+          <label>Note<input id="aNote" maxlength="300"></label>
+          <label>Allowed models <span class="sub">(comma-separated; empty = all)</span><input id="aModels"></label>
+          <div class="row">
+            <label>Monthly token limit <span class="sub">(0 = none)</span><input id="aLimit" type="number" min="0" value="0"></label>
+            <label>Requests / minute <span class="sub">(0 = none)</span><input id="aRpm" type="number" min="0" value="0"></label>
+          </div>
+          <div class="row">
+            <label>$ per 1M input tokens<input id="aIn" type="number" min="0" step="0.01"></label>
+            <label>$ per 1M output tokens<input id="aOut" type="number" min="0" step="0.01"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="aActive" checked> Active</label>
+          <div class="row end"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="ok">Save</button></div>
+        </form></dialog>
+        <dialog id="keyDlg"><div class="dlg">
+          <h2>API key</h2>
+          <p class="sub" id="keyNote"></p>
+          <pre id="keyOut" class="out key"></pre>
+          <div class="row end"><button class="btn" id="copyKey">Copy</button><button class="btn primary" id="closeKey">Done</button></div>
+        </div></dialog>
+      </section>
+
+      <section data-pane="requests" hidden>
+        <div class="card"><h2>Recent requests</h2>
+          <table><thead><tr><th>Time</th><th>Account</th><th>Model</th><th class="num">In</th><th class="num">Out</th><th class="num">ms</th><th class="num">Cost $</th><th>Status</th></tr></thead><tbody id="reqRows"></tbody></table>
+        </div>
+        <div class="card"><h2>Activity</h2><table><tbody id="evRows"></tbody></table></div>
+      </section>
+
+      <section data-pane="settings" hidden>
+        <div class="card">
+          <h2>Model server</h2>
+          <p class="sub">The agent on the model server (it fronts Ollama). The token is the server's AGENT_TOKEN; it is stored encrypted.</p>
+          <form id="setForm">
+            <label>Agent URL<input id="sUrl" placeholder="https://llm-node.example.com"></label>
+            <label>Agent token <span class="sub" id="sTokHint"></span><input id="sTok" type="password" autocomplete="new-password" placeholder="Type to replace"></label>
+            <div class="row">
+              <label>Default $ / 1M input tokens<input id="sIn" type="number" min="0" step="0.01"></label>
+              <label>Default $ / 1M output tokens<input id="sOut" type="number" min="0" step="0.01"></label>
+              <label>Server cost $ / month<input id="sCost" type="number" min="0" step="1"></label>
+            </div>
+            <button class="btn primary">Save</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

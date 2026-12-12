@@ -1,0 +1,29 @@
+# On the model server (103.*): Ollama + the agent. Only the agent is reachable from outside (port 8080,
+# or behind Caddy/HTTPS). Put AGENT_TOKEN in .env next to this file.
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: "30m"
+      OLLAMA_MAX_LOADED_MODELS: "2"
+      OLLAMA_NUM_PARALLEL: "2"
+    restart: unless-stopped
+    # GPU servers: uncomment (needs the NVIDIA container toolkit)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+  agent:
+    build: .
+    env_file: .env
+    environment:
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "${AGENT_BIND:-0.0.0.0}:8080:8080"
+    pid: host            # host-wide CPU/memory figures
+    depends_on: [ollama]
+    restart: unless-stopped
+volumes:
+  ollama:

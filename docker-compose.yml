@@ -1,0 +1,14 @@
+# LLM Ops console + gateway, on the app server. A reverse proxy (e.g. Caddy) sends your console domain to 127.0.0.1:3010.
+# Secrets live in .env next to this file (server only, never committed): see .env.example.
+services:
+  llm-ops:
+    build: .
+    ports:
+      - "127.0.0.1:3010:8000"
+    env_file: .env
+    volumes:
+      - ops-data:/data
+    restart: unless-stopped
+    mem_limit: 256m
+volumes:
+  ops-data:
