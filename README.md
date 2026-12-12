@@ -30,7 +30,25 @@ echo "AGENT_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(36))'
 docker compose up -d --build          # GPU: uncomment the deploy block in docker-compose.yml first
 ```
 
-The agent listens on `127.0.0.1:8080` only. Publish it through an HTTPS reverse proxy on the model server (for example Caddy with its own subdomain), and if you can, allow only the app server's IP. The console accepts only `https://` agent URLs, or loopback ones such as an SSH tunnel.
+The agent listens on `127.0.0.1:8090` only (`AGENT_PORT` changes it). Ollama is capped at 6 CPUs and 16 GB (`OLLAMA_CPUS`, `OLLAMA_MEM`) so other apps on the server keep their share. Reach the agent in one of two ways; the console accepts only `https://` agent URLs, or loopback ones such as the SSH tunnel.
+
+**SSH tunnel (no new public port).** On the app server, make a key just for the tunnel and record the model server's host key:
+
+```bash
+mkdir -p ~/.llm-ops-tunnel && cd ~/.llm-ops-tunnel
+ssh-keygen -t ed25519 -N '' -C llm-ops-tunnel -f id
+ssh-keyscan -t ed25519 <model-server> > known_hosts
+```
+
+On the model server, add the public key to `~/.ssh/authorized_keys` with restrictions, so it can only forward to the agent:
+
+```
+restrict,port-forwarding,permitopen="127.0.0.1:8090",command="/bin/false" ssh-ed25519 AAAA... llm-ops-tunnel
+```
+
+Then in the console's `.env` add `COMPOSE_PROFILES=tunnel`, `TUNNEL_TARGET=<user>@<model-server>`, `TUNNEL_KEYS=/home/<you>/.llm-ops-tunnel` and `UPSTREAM_URL=http://127.0.0.1:8090`.
+
+**HTTPS.** Publish `127.0.0.1:8090` through a reverse proxy on the model server (for example Caddy with its own subdomain), and if you can, allow only the app server's IP.
 
 ## App server (console + gateway)
 
